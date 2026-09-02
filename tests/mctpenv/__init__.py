@@ -413,13 +413,22 @@ class VDMType:
 
 class Endpoint:
     def __init__(
-        self, iface, lladdr, ep_uuid=None, eid=0, types=None, vdm_msg_types=None
+        self,
+        iface,
+        lladdr,
+        ep_uuid=None,
+        eid=0,
+        types=None,
+        vdm_msg_types=None,
+        routing_entries=None,
     ):
         self.iface = iface
         self.lladdr = lladdr
         self.uuid = ep_uuid or uuid.uuid1()
         self.eid = eid
         self.vdm_msg_types = vdm_msg_types or []
+        # None means Get Routing Table Entries is unsupported
+        self.routing_entries = routing_entries
         vdm_set = set([t.msgtype for t in self.vdm_msg_types])
         if types is None:
             self.types = [0] + list(vdm_set)
@@ -449,9 +458,11 @@ class Endpoint:
             else:
                 print(f"unknown MCTP message type {addr.type}")
         else:
+            # Forward to any bridged endpoint, recursing through
+            # further levels of bridging so a message addressed to a
+            # grandchild (or deeper) reaches the right handler.
             for br_ep in self.bridged_eps:
-                if addr.eid == br_ep.eid:
-                    return await br_ep.handle_mctp_message(sock, addr, data)
+                await br_ep.handle_mctp_message(sock, addr, data)
 
     async def handle_mctp_control(self, sock, addr, data):
         flags, opcode = data[0:2]
@@ -473,7 +484,12 @@ class Endpoint:
                 # Set Endpoint ID
                 (op, eid) = data[2:]
                 self.eid = eid
-                pool_size = len(self.bridged_eps)
+                # include the pools already held by nested bridges
+                pool_size = len(self.bridged_eps) + sum(
+                    ep.allocated_pool[1]
+                    for ep in self.bridged_eps
+                    if ep.allocated_pool
+                )
                 alloc_status = 0x00
                 # request a pool if we have one
                 if pool_size:
@@ -517,7 +533,17 @@ class Endpoint:
 
             elif opcode == 8:
                 # Allocate Endpoint IDs
-                (_, _, _, pool_size, pool_start) = data
+                (_, _, alloc_op, pool_size, pool_start) = data
+
+                if alloc_op == 2:
+                    # Get allocation information: report whatever pool
+                    # we currently hold (possibly none), without
+                    # requesting or altering an allocation.
+                    cur_start, cur_size = self.allocated_pool or (0, 0)
+                    data = bytes(hdr + [0x00, 0x00, cur_size, cur_start])
+                    await sock.send(raddr, data)
+                    return
+
                 alloc_status = 0x00
                 if self.allocated_pool is not None:
                     alloc_status = 0x01
@@ -537,6 +563,35 @@ class Endpoint:
                     ]
                 )
                 await sock.send(raddr, data)
+
+            elif opcode == 0x0A:
+                # Get Routing Table Entries
+                if self.routing_entries is None:
+                    await sock.send(raddr, bytes(hdr + [0x05]))
+                    return
+
+                entries = self.routing_entries
+                body = bytes([0x00, 0xFF, len(entries)])
+                for (
+                    eid_range_size,
+                    starting_eid,
+                    entry_type,
+                    binding_id,
+                    media_id,
+                    phys_addr,
+                ) in entries:
+                    body += bytes(
+                        [
+                            eid_range_size,
+                            starting_eid,
+                            entry_type,
+                            binding_id,
+                            media_id,
+                            len(phys_addr),
+                        ]
+                    ) + bytes(phys_addr)
+
+                await sock.send(raddr, bytes(hdr) + body)
 
             elif opcode == 0x0D:
                 self.discovered_devices.add(self.iface.lladdr)

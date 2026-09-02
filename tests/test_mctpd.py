@@ -1033,6 +1033,194 @@ async def test_query_vdm_types_repeating(dbus, mctpd):
     await _assert_vdm_types_empty(dbus, mctp, ep)
 
 
+async def _wait_for_endpoint(dbus, path):
+    """Wait for an endpoint object to be published, returning the
+    managed objects."""
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    for _ in range(50):
+        objects = await mctp_objmgr.call_get_managed_objects()
+        if path in objects:
+            break
+        await trio.sleep(0.01)
+    return objects
+
+
+async def test_bridge_grte_discovers_downstream(dbus, mctpd):
+    """A bridge that implements Get Routing Table Entries has its
+    downstream endpoints discovered directly from the routing table,
+    no polling required."""
+    iface = mctpd.system.interfaces[0]
+    child = Endpoint(iface, bytes())
+    bridge = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    bridge.add_bridged_ep(child)
+    mctpd.network.add_endpoint(bridge)
+
+    expected_bridge_eid = 9
+    expected_child_eid = 10
+    bridge.routing_entries = [
+        (1, expected_child_eid, 0x00, 0x00, 0x00, bytes())
+    ]
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(bridge.lladdr)
+    assert new
+    assert eid == expected_bridge_eid
+    assert child.eid == expected_child_eid
+
+    child_path = (
+        f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints/{child.eid}'
+    )
+    objects = await _wait_for_endpoint(dbus, child_path)
+    assert child_path in objects
+
+
+async def test_bridge_grte_unsupported_falls_back_to_poll(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """If a bridge does not support Get Routing Table Entries, mctpd
+    falls back to polling the bridge's pool, and downstream endpoints
+    are still discovered."""
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    endpoint_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    child = Endpoint(iface, bytes())
+    bridge = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    bridge.add_bridged_ep(child)
+    mctpd.network.add_endpoint(bridge)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    endpoint_added = trio.Semaphore(initial_value=0)
+
+    def ep_added(ep_path, content):
+        if MCTPD_ENDPOINT_I in content:
+            endpoint_added.release()
+
+    await mctp_objmgr.on_interfaces_added(ep_added)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(bridge.lladdr)
+    assert new
+
+    with trio.move_on_after(poll_interval / 1000 * 2) as expected:
+        await endpoint_added.acquire()
+
+    assert not expected.cancelled_caught, (
+        "Timeout waiting for downstream endpoint via poll fallback"
+    )
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_bridge_cascade_invalid_nested_pool(dbus, mctpd):
+    """A nested bridge that reports a pool outside the pool of the
+    bridge above it is not descended into."""
+    iface = mctpd.system.interfaces[0]
+
+    leaf = Endpoint(iface, bytes())
+    leaf.eid = 200
+
+    tier1 = Endpoint(iface, bytes(), types=[0, 1])
+    tier1.add_bridged_ep(leaf)
+    tier1.allocated_pool = (leaf.eid, 1)
+    tier1.routing_entries = [(1, leaf.eid, 0x00, 0x00, 0x00, bytes())]
+
+    tier0 = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    tier0.add_bridged_ep(tier1)
+    tier0.routing_entries = [(1, 10, 0x80, 0x00, 0x00, bytes())]
+    mctpd.network.add_endpoint(tier0)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(tier0.lladdr)
+    assert new
+    assert tier1.eid == 10
+
+    base = f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints'
+    objects = await _wait_for_endpoint(dbus, f'{base}/{tier1.eid}')
+    assert f'{base}/{tier1.eid}' in objects
+    assert f'{base}/{leaf.eid}' not in objects
+
+
+async def test_bridge_cascade_mixed_capability(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """A cascaded bridge system where the first-tier bridge doesn't
+    support GRTE (so its downstream is found by polling) but the
+    nested second-tier bridge behind it does: mctpd should discover
+    the nested bridge via polling, learn its pool via Get Allocation
+    Information (since it wasn't allocated by us), then use GRTE
+    directly against it to discover its own downstream endpoint."""
+
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    endpoint_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+
+    leaf = Endpoint(iface, bytes())
+    leaf.eid = 11
+
+    tier1 = Endpoint(iface, bytes(), types=[0, 1])
+    tier1.add_bridged_ep(leaf)
+    # Simulate tier1 already having received this pool from tier0
+    # and it must be learned via Get Allocation Information instead.
+    tier1.allocated_pool = (leaf.eid, 1)
+    tier1.routing_entries = [(1, leaf.eid, 0x00, 0x00, 0x00, bytes())]
+
+    tier0 = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    tier0.add_bridged_ep(tier1)
+    # tier0.routing_entries left unset: GRTE unsupported, forcing the
+    # poll fallback that discovers tier1.
+    mctpd.network.add_endpoint(tier0)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    endpoint_added = trio.Semaphore(initial_value=0)
+    found = []
+
+    def ep_added(ep_path, content):
+        if MCTPD_ENDPOINT_I in content:
+            found.append(ep_path)
+            endpoint_added.release()
+
+    await mctp_objmgr.on_interfaces_added(ep_added)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(tier0.lladdr)
+    assert new
+
+    with trio.move_on_after(poll_interval / 1000 * 2) as expected:
+        for _ in range(3):
+            await endpoint_added.acquire()
+
+    assert not expected.cancelled_caught, (
+        "Timeout waiting for cascaded bridge endpoints"
+    )
+    assert (
+        f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints/{tier1.eid}'
+        in found
+    )
+    assert (
+        f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints/{leaf.eid}'
+        in found
+    )
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
 async def test_network_local_eids_single(dbus, mctpd):
     """Network1.LocalEIDs should reflect locally-assigned EID state"""
     iface = mctpd.system.interfaces[0]
