@@ -210,6 +210,10 @@ struct peer {
 	// From Get Endpoint UUID. A malloced 16 bytes */
 	uint8_t *uuid;
 
+	// Count of entries from the most recent Get Routing Table
+	// Entries query
+	size_t num_routing_table_entries;
+
 	// Stuff the ctx pointer into peer for tidier parameter passing
 	struct ctx *ctx;
 
@@ -2998,6 +3002,107 @@ static int query_get_peer_uuid(struct peer *peer, uint8_t uuid[16])
 out:
 	mctp_ctrl_cmd_free(&cmd);
 	return rc;
+}
+
+static int query_get_peer_routing_table(struct peer *peer, uint8_t entry_handle,
+					uint8_t *next_handle,
+					size_t *num_entries)
+{
+	struct mctp_ctrl_resp_get_routing_table *resp = NULL;
+	struct mctp_ctrl_cmd_get_routing_table req;
+	struct mctp_ctrl_cmd cmd = { 0 };
+	const uint8_t *p, *end;
+	uint8_t iid;
+	int rc;
+
+	if (peer->state != REMOTE) {
+		warnx("%s: Wrong state for peer %s", __func__,
+		      peer_tostr(peer));
+		return -EPROTO;
+	}
+
+	*num_entries = 0;
+
+	iid = mctp_next_iid(peer->ctx);
+
+	req.entry_handle = entry_handle;
+	mctp_ctrl_msg_hdr_init_req(&req.ctrl_hdr, iid,
+				   MCTP_CTRL_CMD_GET_ROUTING_TABLE_ENTRIES);
+	mctp_ctrl_cmd_init_from_req_type(&cmd, req);
+
+	rc = endpoint_query_peer(peer, &cmd);
+	if (rc < 0)
+		goto out;
+
+	rc = mctp_ctrl_validate_response(
+		&cmd, sizeof(*resp), peer_tostr_short(peer), iid,
+		MCTP_CTRL_CMD_GET_ROUTING_TABLE_ENTRIES);
+	if (rc)
+		goto out;
+
+	resp = cmd.resp;
+	p = (const uint8_t *)(resp + 1);
+	end = (const uint8_t *)cmd.resp + cmd.resp_len;
+
+	for (uint8_t i = 0; i < resp->number_of_entries; i++) {
+		const struct get_routing_table_entry *entry = (const void *)p;
+
+		if ((size_t)(end - p) < sizeof(*entry) ||
+		    (size_t)(end - p) - sizeof(*entry) <
+			    entry->phys_address_size) {
+			warnx("%s: %s: truncated routing table entry %d/%d",
+			      __func__, peer_tostr_short(peer), i,
+			      resp->number_of_entries);
+			rc = -ENOMSG;
+			goto out;
+		}
+
+		if (peer->ctx->verbose)
+			warnx("%s: %s: routing entry eid %d range %d type 0x%02x binding 0x%02x media 0x%02x",
+			      __func__, peer_tostr_short(peer),
+			      entry->starting_eid, entry->eid_range_size,
+			      entry->entry_type,
+			      entry->phys_transport_binding_id,
+			      entry->phys_media_type_id);
+
+		p += sizeof(*entry) + entry->phys_address_size;
+	}
+
+	*next_handle = resp->next_entry_handle;
+	*num_entries = resp->number_of_entries;
+	rc = 0;
+
+out:
+	mctp_ctrl_cmd_free(&cmd);
+	return rc;
+}
+
+static int query_get_peer_routing_table_all(struct peer *peer)
+{
+	uint8_t entry_handle, next_handle;
+	size_t total_entries = 0, page_entries;
+	int rc, iterations;
+
+	entry_handle = 0;
+
+	/* Bound the number of pages fetched, in case a peer never
+	 * returns handle 0xff.
+	 */
+	for (iterations = 0; iterations < 256; iterations++) {
+		rc = query_get_peer_routing_table(peer, entry_handle,
+						  &next_handle, &page_entries);
+		if (rc < 0)
+			return rc;
+
+		total_entries += page_entries;
+
+		if (next_handle == 0xff || next_handle == entry_handle)
+			break;
+		entry_handle = next_handle;
+	}
+
+	peer->num_routing_table_entries = total_entries;
+	return 0;
 }
 
 static int validate_dest_phys(struct ctx *ctx, const dest_phys *dest)
