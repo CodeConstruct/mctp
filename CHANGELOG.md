@@ -17,6 +17,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
    dbus interface for the endpoint role has been added (`Endpoint1`),
    containing a writable `BusOwner` property.
 
+3. `mctp-client` now allows sending to a specific physical address, using new
+   `iface <interface-name>` and `lladdr <lladdr>` arguments.
+
 ### Fixes
 
 1. When bridge-downstream endpoints, added via LearnEndpoint, are removed,
