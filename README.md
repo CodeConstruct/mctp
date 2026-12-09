@@ -95,7 +95,7 @@ Results of mctpd enumeration are also represented as dbus objects, using the
 OpenBMC-specified MCTP endpoint format. Each endpoint appears on the bus at the
 object path:
 
-    /au/com/codeconstruct/mctp/networks/<network-id>/endpoints/<endpoint-id>
+    /au/com/codeconstruct/mctp1/networks/<network-id>/endpoints/<endpoint-id>
 
 where `mctpd` exposes three dbus interfaces for each:
 
