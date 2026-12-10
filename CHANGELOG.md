@@ -31,6 +31,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
    for the org.freedesktop.DBus.Properties interface, which would have
    made properties inaccessible. This has been fixed.
 
+### Changed
+
+1. `mctp-client` now sets a timeout for receiving a reply to a transmitted
+   message. This timeout defaults to 1 second, and is controllable through a
+   new (optional) `--timeout` argument. The previous behaviour (of no timeout)
+   can be invoked with `--timeout=0`.
+
 ## [2.7] - 2026-09-18
 
 ### Added

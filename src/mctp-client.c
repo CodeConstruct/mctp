@@ -13,8 +13,10 @@
 #include <string.h>
 #include <err.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <errno.h>
 #include <limits.h>
+#include <getopt.h>
 
 #include "mctp.h"
 #include "mctp-netlink.h"
@@ -30,6 +32,10 @@ struct physical_address {
 	uint8_t lladdr[MAX_ADDR_LEN];
 	size_t lladdrlen;
 };
+
+// Based on largest default timeout.
+// Current largest default timeout is 1000ms used by libnvme-mi.
+static const uint32_t default_timeout_ms = 1000;
 
 /* Types and values taken from DSP0239 */
 static struct type_lookup_t {
@@ -111,7 +117,7 @@ static int do_type_lookup(char *type_str)
 
 static int do_send_recv(unsigned int net, mctp_eid_t eid, uint8_t type,
 			const struct physical_address *physical,
-			struct data_t *data)
+			struct data_t *data, uint32_t timeout_ms)
 {
 	struct sockaddr_mctp_ext addr;
 	ssize_t rc, recvlen, ctr;
@@ -122,6 +128,19 @@ static int do_send_recv(unsigned int net, mctp_eid_t eid, uint8_t type,
 	sd = socket(AF_MCTP, SOCK_DGRAM, 0);
 	if (sd < 0)
 		err(EXIT_FAILURE, "socket");
+
+	if (timeout_ms) {
+		struct timeval timeout = {
+			.tv_sec = timeout_ms / 1000,
+			.tv_usec = (timeout_ms % 1000) * 1000,
+		};
+		int rc;
+
+		rc = setsockopt(sd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+				sizeof(timeout));
+		if (rc)
+			err(EXIT_FAILURE, "setsockopt(SO_RCVTIMEO)");
+	}
 
 	memset(&addr, 0, sizeof(addr));
 	addr.smctp_base.smctp_tag = MCTP_TAG_OWNER;
@@ -183,9 +202,11 @@ static void print_usage()
 {
 	size_t ctr;
 
-	printf("usage:\n\tmctp-client [net <net>] [eid <eid>] [iface <iface> [lladdr <lladdr>]] type <type> data <data>\n");
+	printf("usage:\n\tmctp-client [--timeout <milliseconds>] [net <net>] [eid <eid>] [iface <iface> [lladdr <lladdr>]] type <type> data <data>\n");
 	printf("at least one of eid or iface is required. iface selects physical addressing.\n");
 	printf("net defaults to MCTP_NET_ANY, eid defaults to 0 with iface.\n");
+	printf("timeout defaults to %u milliseconds. Specify 0 for no timeout.\n",
+	       default_timeout_ms);
 	printf("data is space delimited hexadecimal and must be the last parameter.\n");
 	printf("possible types:\n");
 	for (ctr = 0; ctr < ARRAY_SIZE(type_lookup); ++ctr) {
@@ -231,7 +252,7 @@ static int find_data(int argc, char **argv)
 {
 	int ctr;
 
-	for (ctr = argc - 1; ctr > 0; --ctr) {
+	for (ctr = argc - 1; ctr >= 0; --ctr) {
 		if (!strcmp(argv[ctr], "data"))
 			return ctr;
 	}
@@ -275,12 +296,36 @@ static void resolve_physical_address(const char *iface,
 int main(int argc, char **argv)
 {
 	struct physical_address physical = { 0 };
+	uint32_t timeout_ms = default_timeout_ms;
 	bool valid_eid, valid_type, valid_lladdr;
 	unsigned int net = MCTP_NET_ANY;
 	const char *iface = NULL;
 	struct data_t send_data;
 	int type, ctr, data_idx;
 	mctp_eid_t eid = 0;
+	int opt;
+
+	static const struct option long_opts[] = {
+		{ "timeout", required_argument, NULL, 't' },
+		{ 0 },
+	};
+
+	/* '+' stops at the first non-option, so data bytes are never parsed */
+	while ((opt = getopt_long(argc, argv, "+t", long_opts, NULL)) != -1) {
+		switch (opt) {
+		case 't':
+			if (parse_uint32(optarg, &timeout_ms))
+				errx(EXIT_FAILURE, "invalid timeout: %s",
+				     optarg);
+			break;
+		default:
+			print_usage();
+			return EXIT_FAILURE;
+		}
+	}
+
+	argc -= optind;
+	argv += optind;
 
 	data_idx = find_data(argc, argv);
 	if (data_idx < 0) {
@@ -300,11 +345,14 @@ int main(int argc, char **argv)
 	valid_type = false;
 	valid_lladdr = false;
 
-	for (ctr = 1; ctr < argc; ctr += 2) {
+	for (ctr = 0; ctr < argc; ctr += 2) {
 		char *tag, *val;
 		int rc;
 
 		tag = argv[ctr];
+		if (ctr + 1 >= argc)
+			errx(EXIT_FAILURE, "missing value for argument: %s",
+			     tag);
 		val = argv[ctr + 1];
 
 		if (!strcmp(tag, "eid")) {
@@ -342,5 +390,5 @@ int main(int argc, char **argv)
 		resolve_physical_address(iface, &physical);
 
 	return do_send_recv(net, eid, type, iface ? &physical : NULL,
-			    &send_data);
+			    &send_data, timeout_ms);
 }
