@@ -120,10 +120,6 @@ static int do_send_recv(unsigned int net, mctp_eid_t eid, uint8_t type,
 			struct data_t *data, uint32_t timeout_ms)
 {
 	struct sockaddr_mctp_ext addr;
-	struct timeval timeout = {
-		.tv_sec = timeout_ms / 1000,
-		.tv_usec = (timeout_ms % 1000) * 1000,
-	};
 	ssize_t rc, recvlen, ctr;
 	uint8_t *recv_buffer;
 	socklen_t addrlen;
@@ -133,8 +129,18 @@ static int do_send_recv(unsigned int net, mctp_eid_t eid, uint8_t type,
 	if (sd < 0)
 		err(EXIT_FAILURE, "socket");
 
-	if (setsockopt(sd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
-		err(EXIT_FAILURE, "setsockopt(SO_RCVTIMEO)");
+	if (timeout_ms) {
+		struct timeval timeout = {
+			.tv_sec = timeout_ms / 1000,
+			.tv_usec = (timeout_ms % 1000) * 1000,
+		};
+		int rc;
+
+		rc = setsockopt(sd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+				sizeof(timeout));
+		if (rc)
+			err(EXIT_FAILURE, "setsockopt(SO_RCVTIMEO)");
+	}
 
 	memset(&addr, 0, sizeof(addr));
 	addr.smctp_base.smctp_tag = MCTP_TAG_OWNER;
@@ -199,7 +205,8 @@ static void print_usage()
 	printf("usage:\n\tmctp-client [--timeout <milliseconds>] [net <net>] [eid <eid>] [iface <iface> [lladdr <lladdr>]] type <type> data <data>\n");
 	printf("at least one of eid or iface is required. iface selects physical addressing.\n");
 	printf("net defaults to MCTP_NET_ANY, eid defaults to 0 with iface.\n");
-	printf("timeout defaults to %u milliseconds.\n", default_timeout_ms);
+	printf("timeout defaults to %u milliseconds. Specify 0 for no timeout.\n",
+	       default_timeout_ms);
 	printf("data is space delimited hexadecimal and must be the last parameter.\n");
 	printf("possible types:\n");
 	for (ctr = 0; ctr < ARRAY_SIZE(type_lookup); ++ctr) {
@@ -307,7 +314,7 @@ int main(int argc, char **argv)
 	while ((opt = getopt_long(argc, argv, "+t", long_opts, NULL)) != -1) {
 		switch (opt) {
 		case 't':
-			if (parse_uint32(optarg, &timeout_ms) || !timeout_ms)
+			if (parse_uint32(optarg, &timeout_ms))
 				errx(EXIT_FAILURE, "invalid timeout: %s",
 				     optarg);
 			break;
