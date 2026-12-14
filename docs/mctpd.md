@@ -484,6 +484,17 @@ Such periodic polling is common for all the briged endpoints among allocated
 pool space [`.PoolStart` - `.PoolEnd`] of the bridge.
 Polling could be provisioned to be disabled via setting the value as ```0```.
 
+#### `routing_table_poll_ms`: Periodic routing table refresh interval for bridges.
+
+* type: integer, in milliseconds
+* default: 5000
+
+Interval at which the routing tables of a bridge, and of the bridges behind it,
+are re-read with Get Routing Table Entries, to discover endpoints that were
+added after the bridge was set up. This only applies to bridges that support
+the command; others rely on `endpoint_poll_ms`. The accepted range is the same
+as for `endpoint_poll_ms`, and a value of ```0``` disables the refresh.
+
 ### `[[interface]]`: per-interface configuration
 
 The `[[interface]]` table allows configuration to be applied to specific

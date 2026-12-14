@@ -213,6 +213,10 @@ struct peer {
 	// From Get Routing Table Entries
 	struct get_routing_table_entry *routing_table;
 	size_t num_routing_table_entries;
+	bool has_routing_table;
+
+	// Routing table refresh timer
+	sd_event_source *routing_table_refresh;
 
 	// Stuff the ctx pointer into peer for tidier parameter passing
 	struct ctx *ctx;
@@ -326,6 +330,9 @@ struct ctx {
 	// bus owner/bridge polling interval in usecs for
 	// checking endpoint's accessibility.
 	uint64_t endpoint_poll;
+
+	// interval in usecs for refreshing bridge routing tables.
+	uint64_t routing_table_poll;
 
 	// interface configuration (from config file), to be matched and
 	// applied on new interface events
@@ -2193,6 +2200,13 @@ static int remove_peer(struct peer *peer)
 		sd_event_source_unref(peer->recovery.source);
 	}
 
+	if (peer->routing_table_refresh) {
+		sd_event_source_set_enabled(peer->routing_table_refresh,
+					    SD_EVENT_OFF);
+		sd_event_source_unref(peer->routing_table_refresh);
+		peer->routing_table_refresh = NULL;
+	}
+
 	if (peer->pool_size) {
 		remove_bridged_peers(peer);
 		free(peer->bridge_ep_poll.sources);
@@ -2250,6 +2264,7 @@ static void free_peers(struct ctx *ctx)
 		free(peer->routing_table);
 		free(peer->path);
 		free(peer->bridge_ep_poll.sources);
+		sd_event_source_unref(peer->routing_table_refresh);
 		sd_bus_slot_unref(peer->slot_obmc_endpoint);
 		sd_bus_slot_unref(peer->slot_cc_endpoint);
 		sd_bus_slot_unref(peer->slot_bridge);
@@ -3179,67 +3194,65 @@ static int discover_nested_bridge(struct peer *bridge)
 	return discover_bridge_downstream(bridge);
 }
 
-static void discover_routing_table_peers(struct peer *bridge)
+static void
+discover_routing_table_entry(struct peer *bridge,
+			     const struct get_routing_table_entry *entry)
 {
 	struct net *n = lookup_net(bridge->ctx, bridge->net);
+	uint8_t type = GET_ROUTING_ENTRY_TYPE(entry->entry_type);
+	bool maybe_bridge = type == MCTP_ROUTING_ENTRY_BRIDGE ||
+			    type == MCTP_ROUTING_ENTRY_BRIDGE_AND_ENDPOINTS;
 
-	for (size_t e = 0; e < bridge->num_routing_table_entries; e++) {
-		const struct get_routing_table_entry *entry =
-			&bridge->routing_table[e];
-		uint8_t type = GET_ROUTING_ENTRY_TYPE(entry->entry_type);
-		bool maybe_bridge =
-			type == MCTP_ROUTING_ENTRY_BRIDGE ||
-			type == MCTP_ROUTING_ENTRY_BRIDGE_AND_ENDPOINTS;
+	for (uint8_t i = 0; i < entry->eid_range_size; i++) {
+		mctp_eid_t eid = entry->starting_eid + i;
+		uint8_t ep_type, medium_spec;
+		struct peer *child = NULL;
+		mctp_eid_t ret_eid;
+		int rc;
 
-		for (uint8_t i = 0; i < entry->eid_range_size; i++) {
-			mctp_eid_t eid = entry->starting_eid + i;
-			uint8_t ep_type, medium_spec;
-			struct peer *child = NULL;
-			mctp_eid_t ret_eid;
-			int rc;
+		if (eid == bridge->eid || !mctp_eid_is_valid_unicast(eid))
+			continue;
 
-			if (eid == bridge->eid ||
-			    !mctp_eid_is_valid_unicast(eid))
-				continue;
+		if (n->peers[eid])
+			continue;
 
-			if (n->peers[eid])
-				continue;
-
-			rc = add_peer(bridge->ctx, &bridge->phys, eid,
-				      bridge->net, &child, true);
-			if (rc < 0) {
-				if (bridge->ctx->verbose)
-					warnx("%s: failed to add peer eid %d behind %s: %s",
-					      __func__, eid,
-					      peer_tostr_short(bridge),
-					      strerror(-rc));
-				continue;
-			}
-
-			child->gateway = bridge;
-
-			rc = setup_added_peer(child);
-			if (rc < 0)
-				continue;
-
-			if (!maybe_bridge)
-				continue;
-
-			rc = query_get_endpoint_id(bridge->ctx, &child->phys,
-						   &ret_eid, &ep_type,
-						   &medium_spec, child,
-						   /*retry=*/false);
-			if (rc < 0 || GET_MCTP_GET_EID_EP_TYPE(ep_type) !=
-					      MCTP_GET_EID_EP_TYPE_BRIDGE)
-				continue;
-
-			rc = discover_nested_bridge(child);
-			if (rc < 0 && bridge->ctx->verbose)
-				warnx("%s: failed to discover downstream topology of bridge %s: %s",
-				      __func__, peer_tostr_short(child),
+		rc = add_peer(bridge->ctx, &bridge->phys, eid, bridge->net,
+			      &child, true);
+		if (rc < 0) {
+			if (bridge->ctx->verbose)
+				warnx("%s: failed to add peer eid %d behind %s: %s",
+				      __func__, eid, peer_tostr_short(bridge),
 				      strerror(-rc));
+			continue;
 		}
+
+		child->gateway = bridge;
+
+		rc = setup_added_peer(child);
+		if (rc < 0)
+			continue;
+
+		if (!maybe_bridge)
+			continue;
+
+		rc = query_get_endpoint_id(bridge->ctx, &child->phys, &ret_eid,
+					   &ep_type, &medium_spec, child,
+					   /*retry=*/false);
+		if (rc < 0 || GET_MCTP_GET_EID_EP_TYPE(ep_type) !=
+				      MCTP_GET_EID_EP_TYPE_BRIDGE)
+			continue;
+
+		rc = discover_nested_bridge(child);
+		if (rc < 0 && bridge->ctx->verbose)
+			warnx("%s: failed to discover downstream topology of bridge %s: %s",
+			      __func__, peer_tostr_short(child), strerror(-rc));
 	}
+}
+
+static void discover_routing_table_peers(struct peer *bridge)
+{
+	for (size_t e = 0; e < bridge->num_routing_table_entries; e++)
+		discover_routing_table_entry(bridge, &bridge->routing_table[e]);
 }
 
 /* Get Routing Table Entries is optional, so fall back to polling the
@@ -3251,6 +3264,7 @@ static int discover_bridge_downstream(struct peer *bridge)
 
 	rc = query_get_peer_routing_table_all(bridge);
 	if (rc == 0) {
+		bridge->has_routing_table = true;
 		discover_routing_table_peers(bridge);
 		return 0;
 	}
@@ -6220,6 +6234,20 @@ static int parse_config_bus_owner(struct ctx *ctx, toml_table_t *bus_owner)
 		ctx->endpoint_poll = i * 1000;
 	}
 
+	val = toml_int_in(bus_owner, "routing_table_poll_ms");
+	if (val.ok) {
+		uint64_t i = val.u.i;
+		if (i && ((i > max_poll_interval_ms) ||
+			  (i < min_poll_interval_ms))) {
+			warnx("routing table polling interval invalid "
+			      "(%" PRIu64 " - %" PRIu64 " ms)",
+			      min_poll_interval_ms, max_poll_interval_ms);
+			return -1;
+		}
+
+		ctx->routing_table_poll = i * 1000;
+	}
+
 	return 0;
 }
 
@@ -6530,6 +6558,7 @@ static void setup_config_defaults(struct ctx *ctx)
 	ctx->dyn_eid_min = eid_alloc_min;
 	ctx->dyn_eid_max = eid_alloc_max;
 	ctx->endpoint_poll = 0;
+	ctx->routing_table_poll = 5000000; // 5s
 }
 
 static void free_config(struct ctx *ctx)
@@ -6834,6 +6863,76 @@ static int bridge_poll_start(struct peer *bridge)
 	return 0;
 }
 
+static bool routing_table_has_entry(const struct get_routing_table_entry *table,
+				    size_t num_entries,
+				    const struct get_routing_table_entry *entry)
+{
+	for (size_t i = 0; i < num_entries; i++) {
+		if (!memcmp(&table[i], entry, sizeof(*entry)))
+			return true;
+	}
+	return false;
+}
+
+static void bridge_refresh_routing_table(struct peer *bridge)
+{
+	struct get_routing_table_entry *old = bridge->routing_table;
+	size_t num_old = bridge->num_routing_table_entries;
+	int rc;
+
+	bridge->routing_table = NULL;
+	bridge->num_routing_table_entries = 0;
+
+	rc = query_get_peer_routing_table_all(bridge);
+	if (rc < 0) {
+		// keep the previous table, and try again next time
+		bridge->routing_table = old;
+		bridge->num_routing_table_entries = num_old;
+		return;
+	}
+
+	for (size_t e = 0; e < bridge->num_routing_table_entries; e++) {
+		const struct get_routing_table_entry *entry =
+			&bridge->routing_table[e];
+
+		/* Only walk a range when its entry is new, so that a refresh
+		 * does not turn into polling every EID of the range. A single
+		 * EID is always checked, to pick up an endpoint that has
+		 * returned.
+		 */
+		if (entry->eid_range_size == 1 ||
+		    !routing_table_has_entry(old, num_old, entry))
+			discover_routing_table_entry(bridge, entry);
+	}
+
+	free(old);
+}
+
+static void bridge_refresh_downstream(struct peer *bridge)
+{
+	struct net *n = lookup_net(bridge->ctx, bridge->net);
+
+	if (bridge->has_routing_table)
+		bridge_refresh_routing_table(bridge);
+
+	for (unsigned int i = 0; i < bridge->pool_size; i++) {
+		struct peer *child = n->peers[bridge->pool_start + i];
+
+		if (child && child->gateway == bridge && child->pool_size)
+			bridge_refresh_downstream(child);
+	}
+}
+
+static int bridge_routing_table_refresh(sd_event_source *s, uint64_t usec,
+					void *userdata)
+{
+	struct peer *bridge = userdata;
+
+	bridge_refresh_downstream(bridge);
+	peer_reschedule_poll(s, bridge->ctx->routing_table_poll);
+	return 0;
+}
+
 static int endpoint_allocate_eids(struct peer *peer)
 {
 	uint8_t allocated_pool_size = 0;
@@ -6903,6 +7002,16 @@ static int endpoint_allocate_eids(struct peer *peer)
 	}
 
 	discover_bridge_downstream(peer);
+
+	if (peer->ctx->routing_table_poll && !peer->routing_table_refresh) {
+		rc = mctp_ops.sd_event.add_time_relative(
+			peer->ctx->event, &peer->routing_table_refresh,
+			CLOCK_MONOTONIC, peer->ctx->routing_table_poll, 0,
+			bridge_routing_table_refresh, peer);
+		if (rc < 0)
+			warnx("Failed to setup routing table refresh for bridge (eid %d): %s",
+			      peer->eid, strerror(-rc));
+	}
 
 	return 0;
 }
