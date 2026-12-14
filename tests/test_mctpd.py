@@ -30,6 +30,7 @@ MCTPD_MCTP_P = '/au/com/codeconstruct/mctp1'
 MCTPD_MCTP_I = 'au.com.codeconstruct.MCTP.BusOwner1'
 MCTPD_ENDPOINT_I = 'au.com.codeconstruct.MCTP.Endpoint1'
 MCTPD_ENDPOINT_BRIDGE_I = 'au.com.codeconstruct.MCTP.Bridge1'
+OPENBMC_UUID_I = 'xyz.openbmc_project.Common.UUID'
 DBUS_OBJECT_MANAGER_I = 'org.freedesktop.DBus.ObjectManager'
 DBUS_PROPERTIES_I = 'org.freedesktop.DBus.Properties'
 
@@ -1030,6 +1031,298 @@ async def test_query_vdm_types_repeating(dbus, mctpd):
     ep = RepeatingVDMEndpoint(iface, bytes([0x21]), eid=18, vdm_msg_types=None)
     mctpd.network.add_endpoint(ep)
     await _assert_vdm_types_empty(dbus, mctp, ep)
+
+
+async def _wait_for_endpoint(dbus, path):
+    """Wait for an endpoint object to be published, returning the
+    managed objects."""
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    for _ in range(50):
+        objects = await mctp_objmgr.call_get_managed_objects()
+        if path in objects:
+            break
+        await trio.sleep(0.01)
+    return objects
+
+
+async def test_bridge_grte_discovers_downstream(dbus, mctpd):
+    """A bridge that implements Get Routing Table Entries has its
+    downstream endpoints discovered directly from the routing table,
+    no polling required."""
+    iface = mctpd.system.interfaces[0]
+    child = Endpoint(iface, bytes())
+    bridge = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    bridge.add_bridged_ep(child)
+    mctpd.network.add_endpoint(bridge)
+
+    expected_bridge_eid = 9
+    expected_child_eid = 10
+    bridge.routing_entries = [
+        (1, expected_child_eid, 0x00, 0x00, 0x00, bytes())
+    ]
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(bridge.lladdr)
+    assert new
+    assert eid == expected_bridge_eid
+    assert child.eid == expected_child_eid
+
+    child_path = (
+        f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints/{child.eid}'
+    )
+    objects = await _wait_for_endpoint(dbus, child_path)
+    assert child_path in objects
+
+
+async def test_bridge_grte_unsupported_falls_back_to_poll(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """If a bridge does not support Get Routing Table Entries, mctpd
+    falls back to polling the bridge's pool, and downstream endpoints
+    are still discovered."""
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    endpoint_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    child = Endpoint(iface, bytes())
+    bridge = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    bridge.add_bridged_ep(child)
+    mctpd.network.add_endpoint(bridge)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    endpoint_added = trio.Semaphore(initial_value=0)
+
+    def ep_added(ep_path, content):
+        if MCTPD_ENDPOINT_I in content:
+            endpoint_added.release()
+
+    await mctp_objmgr.on_interfaces_added(ep_added)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(bridge.lladdr)
+    assert new
+
+    with trio.move_on_after(poll_interval / 1000 * 2) as expected:
+        await endpoint_added.acquire()
+
+    assert not expected.cancelled_caught, (
+        "Timeout waiting for downstream endpoint via poll fallback"
+    )
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_bridge_cascade_invalid_nested_pool(dbus, mctpd):
+    """A nested bridge that reports a pool outside the pool of the
+    bridge above it is not descended into."""
+    iface = mctpd.system.interfaces[0]
+
+    leaf = Endpoint(iface, bytes())
+    leaf.eid = 200
+
+    tier1 = Endpoint(iface, bytes(), types=[0, 1])
+    tier1.add_bridged_ep(leaf)
+    tier1.allocated_pool = (leaf.eid, 1)
+    tier1.routing_entries = [(1, leaf.eid, 0x00, 0x00, 0x00, bytes())]
+
+    tier0 = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    tier0.add_bridged_ep(tier1)
+    tier0.routing_entries = [(1, 10, 0x80, 0x00, 0x00, bytes())]
+    mctpd.network.add_endpoint(tier0)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(tier0.lladdr)
+    assert new
+    assert tier1.eid == 10
+
+    base = f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints'
+    objects = await _wait_for_endpoint(dbus, f'{base}/{tier1.eid}')
+    assert f'{base}/{tier1.eid}' in objects
+    assert f'{base}/{leaf.eid}' not in objects
+
+
+async def test_bridge_cascade_mixed_capability(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """A cascaded bridge system where the first-tier bridge doesn't
+    support GRTE (so its downstream is found by polling) but the
+    nested second-tier bridge behind it does: mctpd should discover
+    the nested bridge via polling, learn its pool via Get Allocation
+    Information (since it wasn't allocated by us), then use GRTE
+    directly against it to discover its own downstream endpoint."""
+
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    endpoint_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+
+    leaf = Endpoint(iface, bytes())
+    leaf.eid = 11
+
+    tier1 = Endpoint(iface, bytes(), types=[0, 1])
+    tier1.add_bridged_ep(leaf)
+    # Simulate tier1 already having received this pool from tier0
+    # and it must be learned via Get Allocation Information instead.
+    tier1.allocated_pool = (leaf.eid, 1)
+    tier1.routing_entries = [(1, leaf.eid, 0x00, 0x00, 0x00, bytes())]
+
+    tier0 = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    tier0.add_bridged_ep(tier1)
+    # tier0.routing_entries left unset: GRTE unsupported, forcing the
+    # poll fallback that discovers tier1.
+    mctpd.network.add_endpoint(tier0)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    endpoint_added = trio.Semaphore(initial_value=0)
+    found = []
+
+    def ep_added(ep_path, content):
+        if MCTPD_ENDPOINT_I in content:
+            found.append(ep_path)
+            endpoint_added.release()
+
+    await mctp_objmgr.on_interfaces_added(ep_added)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(tier0.lladdr)
+    assert new
+
+    with trio.move_on_after(poll_interval / 1000 * 2) as expected:
+        for _ in range(3):
+            await endpoint_added.acquire()
+
+    assert not expected.cancelled_caught, (
+        "Timeout waiting for cascaded bridge endpoints"
+    )
+    assert (
+        f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints/{tier1.eid}'
+        in found
+    )
+    assert (
+        f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints/{leaf.eid}'
+        in found
+    )
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def _endpoint_paths(dbus):
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    return await mctp_objmgr.call_get_managed_objects()
+
+
+async def test_bridge_grte_refresh_discovers_new_endpoint(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """An endpoint that appears in a bridge's routing table after the
+    bridge was set up is discovered by the periodic table refresh."""
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    routing_table_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    first = Endpoint(iface, bytes())
+    late = Endpoint(iface, bytes())
+    bridge = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    bridge.add_bridged_ep(first)
+    bridge.add_bridged_ep(late)
+    bridge.routing_entries = [(1, 10, 0x00, 0x00, 0x00, bytes())]
+    mctpd.network.add_endpoint(bridge)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(bridge.lladdr)
+    assert new
+    assert (first.eid, late.eid) == (10, 11)
+
+    base = f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints'
+    objects = await _wait_for_endpoint(dbus, f'{base}/{first.eid}')
+    assert f'{base}/{first.eid}' in objects
+    assert f'{base}/{late.eid}' not in objects
+
+    # no table change, no discovery
+    await trio.sleep(poll_interval / 1000 * 1.5)
+    objects = await _endpoint_paths(dbus)
+    assert f'{base}/{late.eid}' not in objects
+
+    bridge.routing_entries.append((1, 11, 0x00, 0x00, 0x00, bytes()))
+    await trio.sleep(poll_interval / 1000 * 1.5)
+    objects = await _endpoint_paths(dbus)
+    assert f'{base}/{late.eid}' in objects
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_bridge_cascade_grte_refresh_nested(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """An endpoint that appears behind a nested bridge only shows up in
+    the nested bridge's routing table. The refresh of the top-level
+    bridge walks down to the nested bridge and discovers it."""
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    routing_table_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    first = Endpoint(iface, bytes())
+    first.eid = 11
+    late = Endpoint(iface, bytes())
+    late.eid = 12
+
+    tier1 = Endpoint(iface, bytes(), types=[0, 1])
+    tier1.add_bridged_ep(first)
+    tier1.add_bridged_ep(late)
+    tier1.allocated_pool = (first.eid, 2)
+    tier1.routing_entries = [(1, first.eid, 0x00, 0x00, 0x00, bytes())]
+
+    tier0 = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    tier0.add_bridged_ep(tier1)
+    tier0.routing_entries = [(1, 10, 0x80, 0x00, 0x00, bytes())]
+    mctpd.network.add_endpoint(tier0)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(tier0.lladdr)
+    assert new
+    assert tier1.eid == 10
+
+    base = f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints'
+    objects = await _wait_for_endpoint(dbus, f'{base}/{first.eid}')
+    assert f'{base}/{tier1.eid}' in objects
+    assert f'{base}/{first.eid}' in objects
+    assert f'{base}/{late.eid}' not in objects
+
+    # tier0's table is unchanged; only tier1's gains the entry
+    tier1.routing_entries.append((1, late.eid, 0x00, 0x00, 0x00, bytes()))
+    await trio.sleep(poll_interval / 1000 * 1.5)
+    objects = await _endpoint_paths(dbus)
+    assert f'{base}/{late.eid}' in objects
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
 
 
 async def test_network_local_eids_single(dbus, mctpd):
@@ -2429,6 +2722,343 @@ async def test_iface_config_match_path_none(dbus, sysnet, nursery):
     iface = await mctpd_mctp_iface_control_obj(dbus, mctpd.system.interfaces[0])
     role = await iface.get_role()
     assert role != "BusOwner"
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def _setup_bridge_with_downstream(
+    dbus, sysnet, nursery, num_downstream=1, downstream_factory=None
+):
+    """Start mctpd, assign a bridge endpoint, wait for downstream discovery.
+
+    downstream_factory(iface) may be given to construct each downstream
+    endpoint; by default a plain Endpoint is used.
+    """
+    _DOWNSTREAM_POLL_MS = 2500
+    config = f"""
+    [bus-owner]
+    endpoint_poll_ms = {_DOWNSTREAM_POLL_MS}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    bridge_ep = mctpd.network.endpoints[0]
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+
+    downstream_eps = []
+    for _ in range(num_downstream):
+        if downstream_factory:
+            bep = downstream_factory(iface)
+        else:
+            bep = Endpoint(iface, bytes(), types=[0])
+        mctpd.network.add_endpoint(bep)
+        bridge_ep.add_bridged_ep(bep)
+        downstream_eps.append(bep)
+
+    # Subscribe to InterfacesAdded AFTER assign_endpoint returns so we don't
+    # accidentally match the bridge's own Endpoint1 signal (emitted before its
+    # separate Bridge1 signal, so it would pass the downstream filter).
+    (_, _, _, new) = await mctp.call_assign_endpoint(bridge_ep.lladdr)
+    assert new
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+
+    downstream_paths = []
+    discovered = trio.Semaphore(initial_value=0)
+
+    def ep_added(ep_path, content):
+        if (
+            MCTPD_ENDPOINT_I in content
+            and MCTPD_ENDPOINT_BRIDGE_I not in content
+        ):
+            downstream_paths.append(ep_path)
+            discovered.release()
+
+    await mctp_objmgr.on_interfaces_added(ep_added)
+
+    with trio.move_on_after(_DOWNSTREAM_POLL_MS / 1000 * 3) as scope:
+        for _ in range(num_downstream):
+            await discovered.acquire()
+
+    assert not scope.cancelled_caught, (
+        "Timed out waiting for downstream EP discovery"
+    )
+
+    return mctpd, bridge_ep, downstream_eps, downstream_paths
+
+
+async def test_recover_downstream_present(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """Test Downstream peer still alive: recovery transitions Connectivity to Available."""
+    _DOWNSTREAM_TRECLAIM = 5
+    (
+        mctpd,
+        bridge_ep,
+        downstream_eps,
+        downstream_paths,
+    ) = await _setup_bridge_with_downstream(dbus, sysnet, nursery)
+
+    ds_path = downstream_paths[0]
+    ep_obj = await dbus.get_proxy_object(MCTPD_C, ds_path)
+    ep_props = await ep_obj.get_interface(DBUS_PROPERTIES_I)
+    ep_cc = await ep_obj.get_interface(MCTPD_ENDPOINT_I)
+
+    recovered = trio.Semaphore(initial_value=0)
+
+    def on_connectivity_changed(iface, changed, _invalidated):
+        if iface == MCTPD_ENDPOINT_I and 'Connectivity' in changed:
+            if changed['Connectivity'].value == 'Available':
+                recovered.release()
+
+    await ep_props.on_properties_changed(on_connectivity_changed)
+    await ep_cc.call_recover()
+
+    with trio.move_on_after(4 * _DOWNSTREAM_TRECLAIM) as scope:
+        await recovered.acquire()
+
+    assert not scope.cancelled_caught, (
+        "Downstream peer did not recover to Available"
+    )
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_recover_downstream_no_get_uuid(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """Test a downstream peer that does not implement Get Endpoint UUID:
+    a successful liveness probe is sufficient for recovery."""
+    _DOWNSTREAM_TRECLAIM = 5
+    (
+        mctpd,
+        bridge_ep,
+        downstream_eps,
+        downstream_paths,
+    ) = await _setup_bridge_with_downstream(
+        dbus,
+        sysnet,
+        nursery,
+        downstream_factory=lambda iface: CommandUnimplementedEndpoint(
+            0x03, iface, bytes(), types=[0]
+        ),
+    )
+
+    ds_path = downstream_paths[0]
+    ep_obj = await dbus.get_proxy_object(MCTPD_C, ds_path)
+    ep_props = await ep_obj.get_interface(DBUS_PROPERTIES_I)
+    ep_cc = await ep_obj.get_interface(MCTPD_ENDPOINT_I)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+
+    recovered = trio.Semaphore(initial_value=0)
+    removed = []
+
+    def on_connectivity_changed(iface, changed, _invalidated):
+        if iface == MCTPD_ENDPOINT_I and 'Connectivity' in changed:
+            if changed['Connectivity'].value == 'Available':
+                recovered.release()
+
+    def on_removed(path, interfaces):
+        if path == ds_path:
+            removed.append(path)
+
+    await ep_props.on_properties_changed(on_connectivity_changed)
+    await mctp_objmgr.on_interfaces_removed(on_removed)
+    await ep_cc.call_recover()
+
+    with trio.move_on_after(4 * _DOWNSTREAM_TRECLAIM) as scope:
+        await recovered.acquire()
+
+    assert not scope.cancelled_caught, (
+        "Downstream peer without Get Endpoint UUID did not recover"
+    )
+    assert not removed, "Downstream peer was removed during recovery"
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_recover_downstream_removed(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """Test if downstream peer gone while bridge is up: peer is removed after all retries."""
+    _DOWNSTREAM_TRECLAIM = 5
+    (
+        mctpd,
+        bridge_ep,
+        downstream_eps,
+        downstream_paths,
+    ) = await _setup_bridge_with_downstream(dbus, sysnet, nursery)
+
+    ds_path = downstream_paths[0]
+    ep_obj = await dbus.get_proxy_object(MCTPD_C, ds_path)
+    ep_props = await ep_obj.get_interface(DBUS_PROPERTIES_I)
+    ep_cc = await ep_obj.get_interface(MCTPD_ENDPOINT_I)
+
+    degraded = trio.Semaphore(initial_value=0)
+    removed = trio.Semaphore(initial_value=0)
+
+    def on_connectivity_changed(iface, changed, _invalidated):
+        if iface == MCTPD_ENDPOINT_I and 'Connectivity' in changed:
+            if changed['Connectivity'].value == 'Degraded':
+                degraded.release()
+
+    await ep_props.on_properties_changed(on_connectivity_changed)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+
+    def on_ep_removed(ep_path, interfaces):
+        if ep_path == ds_path and MCTPD_ENDPOINT_I in interfaces:
+            removed.release()
+
+    await mctp_objmgr.on_interfaces_removed(on_ep_removed)
+
+    # Disconnect downstream — bridge mock stops routing EID-addressed packets to it.
+    bridge_ep.bridged_eps.remove(downstream_eps[0])
+
+    await ep_cc.call_recover()
+
+    with trio.move_on_after(4 * _DOWNSTREAM_TRECLAIM) as scope:
+        await removed.acquire()
+        await degraded.acquire()
+
+    assert not scope.cancelled_caught, (
+        "Downstream peer was not removed after losing connectivity"
+    )
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_recover_downstream_bridge_unreachable(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """Test if bridge unreachable: downstream peer is removed when physical probe fails."""
+    _DOWNSTREAM_TRECLAIM = 5
+    (
+        mctpd,
+        bridge_ep,
+        downstream_eps,
+        downstream_paths,
+    ) = await _setup_bridge_with_downstream(dbus, sysnet, nursery)
+
+    ds_path = downstream_paths[0]
+    ep_obj = await dbus.get_proxy_object(MCTPD_C, ds_path)
+    ep_props = await ep_obj.get_interface(DBUS_PROPERTIES_I)
+    ep_cc = await ep_obj.get_interface(MCTPD_ENDPOINT_I)
+
+    degraded = trio.Semaphore(initial_value=0)
+    removed = trio.Semaphore(initial_value=0)
+
+    def on_connectivity_changed(iface, changed, _invalidated):
+        if iface == MCTPD_ENDPOINT_I and 'Connectivity' in changed:
+            if changed['Connectivity'].value == 'Degraded':
+                degraded.release()
+
+    await ep_props.on_properties_changed(on_connectivity_changed)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+
+    def on_ep_removed(ep_path, interfaces):
+        if ep_path == ds_path and MCTPD_ENDPOINT_I in interfaces:
+            removed.release()
+
+    await mctp_objmgr.on_interfaces_removed(on_ep_removed)
+
+    mctpd.network.endpoints.remove(bridge_ep)
+
+    await ep_cc.call_recover()
+
+    with trio.move_on_after(4 * _DOWNSTREAM_TRECLAIM) as scope:
+        await removed.acquire()
+        await degraded.acquire()
+
+    assert not scope.cancelled_caught, (
+        "Downstream peer was not removed after bridge became unreachable"
+    )
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_recover_downstream_exchange(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """Test if bridge reassigns pool EID to a new device, old peer removed, new peer added."""
+    _DOWNSTREAM_TRECLAIM = 5
+    (
+        mctpd,
+        bridge_ep,
+        downstream_eps,
+        downstream_paths,
+    ) = await _setup_bridge_with_downstream(dbus, sysnet, nursery)
+
+    ds_path = downstream_paths[0]
+    ep_obj = await dbus.get_proxy_object(MCTPD_C, ds_path)
+    ep_props = await ep_obj.get_interface(DBUS_PROPERTIES_I)
+    ep_cc = await ep_obj.get_interface(MCTPD_ENDPOINT_I)
+
+    degraded = trio.Semaphore(initial_value=0)
+    removed = trio.Semaphore(initial_value=0)
+    added = trio.Semaphore(initial_value=0)
+    added_uuid = []
+
+    def on_connectivity_changed(iface, changed, _invalidated):
+        if iface == MCTPD_ENDPOINT_I and 'Connectivity' in changed:
+            if changed['Connectivity'].value == 'Degraded':
+                degraded.release()
+
+    await ep_props.on_properties_changed(on_connectivity_changed)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+
+    def on_ep_removed(ep_path, interfaces):
+        if ep_path == ds_path and MCTPD_ENDPOINT_I in interfaces:
+            removed.release()
+
+    def on_ep_added(ep_path, content):
+        if ep_path == ds_path and MCTPD_ENDPOINT_I in content:
+            if OPENBMC_UUID_I in content and 'UUID' in content[OPENBMC_UUID_I]:
+                added_uuid.append(content[OPENBMC_UUID_I]['UUID'].value)
+            added.release()
+
+    await mctp_objmgr.on_interfaces_removed(on_ep_removed)
+    await mctp_objmgr.on_interfaces_added(on_ep_added)
+
+    old_ds = downstream_eps[0]
+    new_ds = Endpoint(old_ds.iface, bytes(), types=[0])
+    new_ds.eid = old_ds.eid  # same pool EID, fresh UUID
+
+    bridge_ep.bridged_eps.remove(old_ds)
+    bridge_ep.bridged_eps.append(new_ds)
+    mctpd.network.add_endpoint(new_ds)
+
+    await ep_cc.call_recover()
+
+    with trio.move_on_after(4 * _DOWNSTREAM_TRECLAIM) as scope:
+        await removed.acquire()
+        await added.acquire()
+        await degraded.acquire()
+
+    assert not scope.cancelled_caught, (
+        "Downstream peer exchange did not emit Remove + Add"
+    )
+
+    # Verify the re-added peer carries the new device's UUID, not the old one.
+    assert added_uuid, "InterfacesAdded did not include a UUID property"
+    assert added_uuid[0] == str(new_ds.uuid), (
+        f"New peer UUID {added_uuid[0]!r} does not match "
+        f"replacement device UUID {new_ds.uuid!r}"
+    )
 
     res = await mctpd.stop_mctpd()
     assert res == 0
