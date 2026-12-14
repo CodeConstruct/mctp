@@ -1221,6 +1221,110 @@ async def test_bridge_cascade_mixed_capability(
     assert res == 0
 
 
+async def _endpoint_paths(dbus):
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    return await mctp_objmgr.call_get_managed_objects()
+
+
+async def test_bridge_grte_refresh_discovers_new_endpoint(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """An endpoint that appears in a bridge's routing table after the
+    bridge was set up is discovered by the periodic table refresh."""
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    routing_table_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    first = Endpoint(iface, bytes())
+    late = Endpoint(iface, bytes())
+    bridge = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    bridge.add_bridged_ep(first)
+    bridge.add_bridged_ep(late)
+    bridge.routing_entries = [(1, 10, 0x00, 0x00, 0x00, bytes())]
+    mctpd.network.add_endpoint(bridge)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(bridge.lladdr)
+    assert new
+    assert (first.eid, late.eid) == (10, 11)
+
+    base = f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints'
+    objects = await _wait_for_endpoint(dbus, f'{base}/{first.eid}')
+    assert f'{base}/{first.eid}' in objects
+    assert f'{base}/{late.eid}' not in objects
+
+    # no table change, no discovery
+    await trio.sleep(poll_interval / 1000 * 1.5)
+    objects = await _endpoint_paths(dbus)
+    assert f'{base}/{late.eid}' not in objects
+
+    bridge.routing_entries.append((1, 11, 0x00, 0x00, 0x00, bytes()))
+    await trio.sleep(poll_interval / 1000 * 1.5)
+    objects = await _endpoint_paths(dbus)
+    assert f'{base}/{late.eid}' in objects
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
+async def test_bridge_cascade_grte_refresh_nested(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """An endpoint that appears behind a nested bridge only shows up in
+    the nested bridge's routing table. The refresh of the top-level
+    bridge walks down to the nested bridge and discovers it."""
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    routing_table_poll_ms = {poll_interval}
+    """
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    first = Endpoint(iface, bytes())
+    first.eid = 11
+    late = Endpoint(iface, bytes())
+    late.eid = 12
+
+    tier1 = Endpoint(iface, bytes(), types=[0, 1])
+    tier1.add_bridged_ep(first)
+    tier1.add_bridged_ep(late)
+    tier1.allocated_pool = (first.eid, 2)
+    tier1.routing_entries = [(1, first.eid, 0x00, 0x00, 0x00, bytes())]
+
+    tier0 = Endpoint(iface, bytes([0x1E]), types=[0, 1])
+    tier0.add_bridged_ep(tier1)
+    tier0.routing_entries = [(1, 10, 0x80, 0x00, 0x00, bytes())]
+    mctpd.network.add_endpoint(tier0)
+
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    (eid, net, path, new) = await mctp.call_assign_endpoint(tier0.lladdr)
+    assert new
+    assert tier1.eid == 10
+
+    base = f'/au/com/codeconstruct/mctp1/networks/{net}/endpoints'
+    objects = await _wait_for_endpoint(dbus, f'{base}/{first.eid}')
+    assert f'{base}/{tier1.eid}' in objects
+    assert f'{base}/{first.eid}' in objects
+    assert f'{base}/{late.eid}' not in objects
+
+    # tier0's table is unchanged; only tier1's gains the entry
+    tier1.routing_entries.append((1, late.eid, 0x00, 0x00, 0x00, bytes()))
+    await trio.sleep(poll_interval / 1000 * 1.5)
+    objects = await _endpoint_paths(dbus)
+    assert f'{base}/{late.eid}' in objects
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
 async def test_network_local_eids_single(dbus, mctpd):
     """Network1.LocalEIDs should reflect locally-assigned EID state"""
     iface = mctpd.system.interfaces[0]
