@@ -416,6 +416,16 @@ and `mode` are accepted.
 This section affects MCTP protocol behaviour, and any common values used for
 both bus-owner and endpoint modes.
 
+#### `routing_table_polling_interval_ms`: endpoint-role discovery interval
+
+After receiving a Set Endpoint ID request, `mctpd` polls the assigning bus
+owner's routing table, and then those of discovered bridges. The interval is
+in milliseconds, defaults to 30000, and may be set to 0 to disable polling.
+Discovered EIDs are published only after a successful Get Message Type Support
+response. Existing endpoints are not removed merely because they disappear from
+a routing table. Recovery for bridged endpoints is not yet fully supported:
+see [issue #149](https://github.com/CodeConstruct/mctp/issues/149).
+
 #### `message_timeout_ms`: global MCTP message timeout
 
 * type: integer, in milliseconds

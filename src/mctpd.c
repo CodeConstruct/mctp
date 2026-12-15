@@ -231,6 +231,7 @@ struct peer {
 	struct {
 		sd_event_source **sources;
 	} bridge_ep_poll;
+	sd_event_source *routing_table_poll;
 };
 
 struct msg_type_support {
@@ -297,6 +298,7 @@ struct ctx {
 
 	// Timeout in usecs for a MCTP response
 	uint64_t mctp_timeout;
+	uint64_t routing_table_polling_interval;
 
 	// Next IID to use
 	uint8_t iid;
@@ -378,6 +380,7 @@ static int publish_peer(struct peer *peer);
 static int unpublish_peer(struct peer *peer);
 static int peer_route_update(struct peer *peer, uint16_t type);
 static int peer_neigh_update(struct peer *peer, uint16_t type);
+static int peer_routing_table_polling_enable(struct peer *peer);
 
 static int add_interface_local(struct ctx *ctx, int ifindex);
 static int del_interface(struct link *link);
@@ -551,7 +554,6 @@ static const char *peer_tostr_short(const struct peer *peer)
 
 static int defer_free_handler(sd_event_source *s, void *userdata)
 {
-	free(userdata);
 	sd_event_source_unref(s);
 	return 0;
 }
@@ -559,6 +561,7 @@ static int defer_free_handler(sd_event_source *s, void *userdata)
 /* Returns ptr, frees it on the next default event loop cycle (defer)*/
 static void *dfree(void *ptr)
 {
+	sd_event_source *s = NULL;
 	sd_event *e = NULL;
 	int rc;
 
@@ -569,11 +572,15 @@ static void *dfree(void *ptr)
 		warnx("defer_free no event loop");
 		goto out;
 	}
-	rc = sd_event_add_defer(e, NULL, defer_free_handler, ptr);
+	rc = sd_event_add_defer(e, &s, defer_free_handler, ptr);
 	if (rc < 0) {
 		warnx("defer_free failed adding");
 		goto out;
 	}
+	// The source frees ptr when destroyed, including when the loop exits first.
+	sd_event_source_set_destroy_callback(s, free);
+	sd_event_source_set_floating(s, 1);
+	sd_event_source_unref(s);
 
 out:
 	if (e)
@@ -938,8 +945,14 @@ static int handle_control_set_endpoint_id(struct ctx *ctx, int sd,
 		}
 
 		rc = setup_added_peer(peer);
-		if (rc < 0)
+		if (rc < 0) {
 			warnx("ERR: cannot add bus owner to object lists");
+			return 0;
+		}
+		rc = peer_routing_table_polling_enable(peer);
+		if (rc < 0)
+			warnx("failed to enable bus owner routing table polling: %s",
+			      strerror(-rc));
 
 		return 0;
 
@@ -2183,6 +2196,7 @@ static int remove_peer(struct peer *peer)
 		free(peer->bridge_ep_poll.sources);
 		peer->bridge_ep_poll.sources = NULL;
 	}
+	sd_event_source_disable_unref(peer->routing_table_poll);
 
 	n->peers[peer->eid] = NULL;
 	free(peer->message_types);
@@ -2228,6 +2242,7 @@ static void free_peers(struct ctx *ctx)
 {
 	for (size_t i = 0; i < ctx->num_peers; i++) {
 		struct peer *peer = ctx->peers[i];
+		sd_event_source_disable_unref(peer->routing_table_poll);
 		free(peer->message_types);
 		free(peer->vdm_types);
 		free(peer->uuid);
@@ -2647,6 +2662,126 @@ static void set_berr(struct ctx *ctx, int errcode, sd_bus_error *berr)
 			      berr->message, errcode, strerror(-errcode));
 		}
 	}
+}
+
+static int routing_table_poll(sd_event_source *source, uint64_t usec,
+			      void *userdata)
+{
+	struct peer *peer = userdata;
+	bool seen[256] = { false };
+	uint8_t handle = 0;
+	int rc;
+
+	while (handle != 0xff && !seen[handle]) {
+		struct mctp_ctrl_cmd_get_routing_table req = { 0 };
+		struct mctp_ctrl_resp_get_routing_table *resp;
+		struct mctp_ctrl_cmd cmd = { 0 };
+		uint8_t iid = mctp_next_iid(peer->ctx);
+		size_t offset;
+
+		seen[handle] = true;
+		mctp_ctrl_msg_hdr_init_req(
+			&req.ctrl_hdr, iid,
+			MCTP_CTRL_CMD_GET_ROUTING_TABLE_ENTRIES);
+		req.entry_handle = handle;
+		mctp_ctrl_cmd_init_from_req_type(&cmd, req);
+		rc = endpoint_query_peer(peer, &cmd);
+		if (rc < 0)
+			goto page_done;
+		rc = mctp_ctrl_validate_response(
+			&cmd, sizeof(*resp), peer_tostr_short(peer), iid,
+			MCTP_CTRL_CMD_GET_ROUTING_TABLE_ENTRIES);
+		if (rc)
+			goto page_done;
+
+		resp = cmd.resp;
+		handle = resp->next_entry_handle;
+		offset = sizeof(*resp);
+		for (unsigned int index = 0; index < resp->number_of_entries;
+		     index++) {
+			struct get_routing_table_entry *entry;
+			size_t entry_size;
+
+			if (cmd.resp_len - offset < sizeof(*entry)) {
+				rc = -EPROTO;
+				goto page_done;
+			}
+			entry = (void *)((uint8_t *)cmd.resp + offset);
+			entry_size = sizeof(*entry) + entry->phys_address_size;
+			if (entry_size > cmd.resp_len - offset) {
+				rc = -EPROTO;
+				goto page_done;
+			}
+			offset += entry_size;
+		}
+
+		offset = sizeof(*resp);
+		for (unsigned int index = 0; index < resp->number_of_entries;
+		     index++) {
+			struct get_routing_table_entry *entry =
+				(void *)((uint8_t *)cmd.resp + offset);
+			unsigned int type =
+				GET_ROUTING_ENTRY_TYPE(entry->entry_type);
+			unsigned int count =
+				type == MCTP_ROUTING_ENTRY_ENDPOINTS ?
+					entry->eid_range_size :
+					1;
+
+			offset += sizeof(*entry) + entry->phys_address_size;
+			for (unsigned int index_eid = 0; index_eid < count;
+			     index_eid++) {
+				unsigned int eid =
+					entry->starting_eid + index_eid;
+				struct peer *remote_peer;
+
+				if (eid > UINT8_MAX ||
+				    !mctp_eid_is_valid_unicast(eid))
+					break;
+				rc = add_peer(peer->ctx, &peer->phys, eid,
+					      peer->net, &remote_peer, true);
+				if (rc < 0)
+					continue;
+				if (!remote_peer->published) {
+					add_peer_route(remote_peer);
+					rc = setup_added_peer(remote_peer);
+					if (rc < 0)
+						continue;
+				}
+				if (remote_peer->state == REMOTE &&
+				    (type == MCTP_ROUTING_ENTRY_BRIDGE ||
+				     type == MCTP_ROUTING_ENTRY_BRIDGE_AND_ENDPOINTS))
+					peer_routing_table_polling_enable(
+						remote_peer);
+			}
+		}
+		rc = 0;
+page_done:
+		mctp_ctrl_cmd_free(&cmd);
+		if (rc) {
+			if (peer->ctx->verbose)
+				warnx("routing table request failed for %s: %s",
+				      peer_tostr_short(peer), strerror(-rc));
+			break;
+		}
+	}
+
+	rc = mctp_ops.sd_event.source_set_time_relative(
+		source, peer->ctx->routing_table_polling_interval);
+	if (rc < 0)
+		return rc;
+	return sd_event_source_set_enabled(source, SD_EVENT_ONESHOT);
+}
+
+static int peer_routing_table_polling_enable(struct peer *peer)
+{
+	if (peer->routing_table_poll ||
+	    !peer->ctx->routing_table_polling_interval)
+		return 0;
+
+	return mctp_ops.sd_event.add_time_relative(peer->ctx->event,
+						   &peer->routing_table_poll,
+						   CLOCK_MONOTONIC, 0, 0,
+						   routing_table_poll, peer);
 }
 
 static int query_get_endpoint_id(struct ctx *ctx, const dest_phys *dest,
@@ -5764,6 +5899,15 @@ static int parse_config_mctp(struct ctx *ctx, toml_table_t *mctp_tab)
 		}
 		ctx->mctp_timeout = i * 1000;
 	}
+	val = toml_int_in(mctp_tab, "routing_table_polling_interval_ms");
+	if (val.ok) {
+		int64_t interval = val.u.i;
+		if (interval < 0 || interval > 100 * 1000) {
+			warnx("invalid routing_table_polling_interval_ms value");
+			return -1;
+		}
+		ctx->routing_table_polling_interval = interval * 1000;
+	}
 
 	val = toml_string_in(mctp_tab, "uuid");
 	if (val.ok) {
@@ -6161,6 +6305,7 @@ static void setup_ctrl_cmd_defaults(struct ctx *ctx)
 static void setup_config_defaults(struct ctx *ctx)
 {
 	ctx->mctp_timeout = 250000; // 250ms
+	ctx->routing_table_polling_interval = 30000000;
 	ctx->default_role = ENDPOINT_ROLE_BUS_OWNER;
 	ctx->max_pool_size = 15;
 	ctx->dyn_eid_min = eid_alloc_min;
